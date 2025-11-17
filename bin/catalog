@@ -1,0 +1,135 @@
+#!/usr/bin/env php
+<?php
+declare(strict_types=1);
+
+require __DIR__ . '/../src/autoload.php';
+
+use BlackCat\Catalog\CatalogRuntime;
+use BlackCat\Catalog\Config\CatalogConfig;
+
+$scriptArgs = $_SERVER['argv'] ?? [];
+array_shift($scriptArgs);
+$configPath = getenv('BLACKCAT_CATALOG_CONFIG') ?: __DIR__ . '/../config/example.catalog.php';
+$command = 'help';
+$commandArgs = [];
+
+for ($i = 0; $i < count($scriptArgs); $i++) {
+    $token = $scriptArgs[$i];
+    if ($token === '--config' || $token === '-c') {
+        $configPath = $scriptArgs[$i + 1] ?? $configPath;
+        $i++;
+        continue;
+    }
+    if (str_starts_with($token, '--config=')) {
+        [$key, $value] = explode('=', $token, 2);
+        $configPath = $value;
+        continue;
+    }
+
+    $command = $token;
+    $commandArgs = array_slice($scriptArgs, $i + 1);
+    break;
+}
+
+try {
+    $config = CatalogConfig::fromFile($configPath);
+} catch (\Throwable $e) {
+    fwrite(STDERR, 'Failed to load catalog config: ' . $e->getMessage() . PHP_EOL);
+    exit(1);
+}
+
+$runtime = CatalogRuntime::boot($config);
+
+switch ($command) {
+    case 'modules:list':
+        [$options, $positional] = extractOptions($commandArgs);
+        $category = $options['category'] ?? ($positional[0] ?? null);
+        $modules = $runtime->listModules($category);
+        if ($modules === []) {
+            echo "No modules found" . PHP_EOL;
+            exit(0);
+        }
+        foreach ($modules as $module) {
+            echo sprintf("- %s [%s]: %s" . PHP_EOL, $module->name(), $module->category(), $module->summary());
+        }
+        exit(0);
+    case 'module:show':
+        $name = $commandArgs[0] ?? '';
+        if ($name === '') {
+            fwrite(STDERR, "Usage: catalog module:show <name>" . PHP_EOL);
+            exit(1);
+        }
+        $module = $runtime->showModule($name);
+        if ($module === null) {
+            fwrite(STDERR, "Module {$name} not found" . PHP_EOL);
+            exit(1);
+        }
+        echo json_encode($module->toArray(), JSON_PRETTY_PRINT) . PHP_EOL;
+        exit(0);
+    case 'security:scan':
+        [$options] = extractOptions($commandArgs);
+        $report = $runtime->scanSecurity();
+        if (($options['format'] ?? null) === 'json') {
+            echo json_encode($report->toArray(), JSON_PRETTY_PRINT) . PHP_EOL;
+        } else {
+            echo sprintf('Modules checked: %d' . PHP_EOL, $report->modulesChecked());
+            foreach ($report->errors() as $error) {
+                echo '[ERROR] ' . $error . PHP_EOL;
+            }
+            foreach ($report->warnings() as $warning) {
+                echo '[WARN] ' . $warning . PHP_EOL;
+            }
+            echo 'Security status: ' . ($report->isSuccessful() ? 'ok' : 'failed') . PHP_EOL;
+        }
+        exit($report->isSuccessful() ? 0 : 1);
+    case 'help':
+    default:
+        printHelp();
+        exit($command === 'help' ? 0 : 1);
+}
+
+/**
+ * @param array<int,string> $args
+ * @return array{0:array<string,string>,1:array<int,string>}
+ */
+function extractOptions(array $args): array
+{
+    $options = [];
+    $positionals = [];
+
+    for ($i = 0; $i < count($args); $i++) {
+        $token = $args[$i];
+        if (!str_starts_with($token, '--')) {
+            $positionals[] = $token;
+            continue;
+        }
+
+        if (str_contains($token, '=')) {
+            [$key, $value] = explode('=', $token, 2);
+            $options[ltrim($key, '-')] = $value;
+            continue;
+        }
+
+        $key = ltrim($token, '-');
+        $value = $args[$i + 1] ?? '1';
+        $options[$key] = $value;
+        $i++;
+    }
+
+    return [$options, $positionals];
+}
+
+function printHelp(): void
+{
+    echo <<<TXT
+BlackCat Catalog CLI
+
+Usage:
+  catalog modules:list [--category=identity]
+  catalog module:show <name>
+  catalog security:scan [--format=json]
+  catalog help
+
+Set BLACKCAT_CATALOG_CONFIG or use --config to select config file.
+TXT;
+}
